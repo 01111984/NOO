@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NovaCraft: Single-File Sandbox</title>
+  <style>
+    :root {
+      --ui-bg: rgba(10, 14, 22, 0.62);
+      --ui-border: rgba(255,255,255,0.18);
+      --accent: #7dd3fc;
+      --danger: #f87171;
+    }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0b1220;
+      color: #f8fafc;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial, "Noto Sans", "Liberation Sans", sans-serif;
+      user-select: none;
+    }
+    #gameCanvas {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      image-rendering: pixelated;
+      cursor: crosshair;
+    }
+    .hud {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+    }
+    .panel {
+      background: var(--ui-bg);
+      border: 1px solid var(--ui-border);
+      border-radius: 12px;
+      backdrop-filter: blur(4px);
+      box-shadow: 0 8px 30px rgba(0,0,0,0.25);
+    }
+    #stats {
+      position: absolute;
+      top: 14px;
+      left: 14px;
+      padding: 10px 12px;
+      min-width: 240px;
+      line-height: 1.4;
+      font-size: 13px;
+    }
+    #hotbar {
+      position: absolute;
+      left: 50%;
+      transform: translateX(-50%);
+      bottom: 14px;
+      display: flex;
+      gap: 6px;
+      padding: 8px;
+      pointer-events: auto;
+    }
+    .slot {
+      width: 56px;
+      height: 56px;
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      position: relative;
+      color: white;
+      text-shadow: 0 1px 3px rgba(0,0,0,.8);
+      font-weight: 700;
+      font-size: 11px;
+      overflow: hidden;
+      background: rgba(255,255,255,0.03);
+    }
+    .slot.selected {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+      box-shadow: inset 0 0 0 1px rgba(125,211,252,0.7), 0 0 14px rgba(125,211,252,0.35);
+    }
+    .slot img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      image-rendering: pixelated;
+      opacity: .88;
+    }
+    .qty {
+      position: absolute;
+      right: 4px;
+      bottom: 3px;
+      font-size: 12px;
+    }
+    #crafting {
+      position: absolute;
+      right: 14px;
+      top: 14px;
+      width: 280px;
+      max-height: 55vh;
+      overflow: auto;
+      padding: 10px;
+      display: none;
+      pointer-events: auto;
+    }
+    #crafting h3 {
+      margin: 0 0 8px;
+      font-size: 14px;
+      letter-spacing: .4px;
+      color: var(--accent);
+    }
+    .recipe {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      padding: 8px;
+      margin-bottom: 6px;
+      font-size: 12px;
+      gap: 6px;
+    }
+    .recipe button {
+      background: rgba(125,211,252,0.15);
+      border: 1px solid rgba(125,211,252,0.4);
+      color: #e0f2fe;
+      border-radius: 7px;
+      font-weight: 700;
+      padding: 4px 9px;
+      cursor: pointer;
+    }
+    .recipe button:disabled {
+      opacity: .45;
+      cursor: not-allowed;
+    }
+    #tip {
+      position: absolute;
+      left: 50%;
+      transform: translateX(-50%);
+      top: 14px;
+      padding: 7px 12px;
+      font-size: 12px;
+      color: #e2e8f0;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas"></canvas>
+  <div class="hud">
+    <div id="stats" class="panel"></div>
+    <div id="tip" class="panel">WASD/Arrows move • Space jump • Left click mine • Right click place • 1-9 select • C crafting • M music</div>
+    <div id="crafting" class="panel"></div>
+    <div id="hotbar" class="panel"></div>
+  </div>
+<script>
+(() => {
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  const statsEl = document.getElementById('stats');
+  const hotbarEl = document.getElementById('hotbar');
+  const craftingEl = document.getElementById('crafting');
+
+  const BLOCK = 24;
+  const WORLD_W = 280;
+  const WORLD_H = 120;
+  const GRAVITY = 0.42;
+  const FRICTION = 0.82;
+
+  const rand = (a=1, b=0) => Math.random() * (a - b) + b;
+  const clamp = (v,min,max) => Math.max(min, Math.min(max, v));
+
+  const audio = (() => {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const ac = new AC();
+    let musicOn = true;
+    const beep = ({f=220, d=0.12, t='square', v=0.08, slide=0}) => {
+      const o = ac.createOscillator();
+      const g = ac.createGain();
+      o.type = t;
+      o.frequency.value = f;
+      o.frequency.exponentialRampToValueAtTime(Math.max(20, f+slide), ac.currentTime + d);
+      g.gain.value = 0.0001;
+      g.gain.exponentialRampToValueAtTime(v, ac.currentTime + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + d);
+      o.connect(g).connect(ac.destination);
+      o.start();
+      o.stop(ac.currentTime + d + 0.02);
+    };
+    const noiseBurst = (d=0.08, v=0.09) => {
+      const buffer = ac.createBuffer(1, ac.sampleRate * d, ac.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i=0; i<data.length; i++) data[i] = (Math.random()*2-1) * (1-i/data.length);
+      const src = ac.createBufferSource();
+      const g = ac.createGain();
+      g.gain.value = v;
+      src.buffer = buffer;
+      src.connect(g).connect(ac.destination);
+      src.start();
+    };
+
+    let timer = 0;
+    const song = [
+      [262,330,392],[294,370,440],[247,311,392],[220,277,349],
+      [196,247,330],[220,277,349],[247,311,392],[294,370,440]
+    ];
+    const tickMusic = (dt) => {
+      if (!musicOn) return;
+      timer -= dt;
+      if (timer <= 0) {
+        const chord = song[(performance.now()/550|0)%song.length];
+        chord.forEach((n, i)=>beep({f:n, d:0.5, t:'triangle', v:0.028/(i+1), slide: rand(4,-4)}));
+        timer = 0.55;
+      }
+    };
+
+    return {
+      enable: () => ac.resume(),
+      toggleMusic: () => musicOn = !musicOn,
+      mine: () => { noiseBurst(0.05, 0.05); beep({f:110, d:0.07, t:'sawtooth', v:0.05, slide:-40}); },
+      place: () => beep({f:180, d:0.06, t:'square', v:0.05, slide:20}),
+      hurt: () => beep({f:120, d:0.2, t:'sawtooth', v:0.09, slide:-80}),
+      jump: () => beep({f:260, d:0.08, t:'triangle', v:0.05, slide:90}),
+      craft: () => [392,494,587].forEach((f,i)=>setTimeout(()=>beep({f, d:0.12, t:'triangle', v:0.05}), i*50)),
+      tickMusic,
+      get musicOn() { return musicOn; }
+    };
+  })();
+
+  function textureFromPainter(paint){
+    const c = document.createElement('canvas');
+    c.width = c.height = 32;
+    const x = c.getContext('2d');
+    paint(x, c.width);
+    return c.toDataURL();
+  }
+
+  const textures = {
+    grass: textureFromPainter((x,s)=>{x.fillStyle='#3f7f31';x.fillRect(0,0,s,s);for(let i=0;i<80;i++){x.fillStyle=`rgba(${30+Math.random()*40},${130+Math.random()*90},${30+Math.random()*30},0.55)`;x.fillRect(Math.random()*s,Math.random()*s,2,2);}x.fillStyle='rgba(180,220,90,.8)';x.fillRect(0,0,s,7);} ),
+    dirt: textureFromPainter((x,s)=>{x.fillStyle='#6e4a2f';x.fillRect(0,0,s,s);for(let i=0;i<90;i++){x.fillStyle=`rgba(${90+Math.random()*45},${40+Math.random()*40},${20+Math.random()*20},0.4)`;x.fillRect(Math.random()*s,Math.random()*s,2,2);} }),
+    stone: textureFromPainter((x,s)=>{x.fillStyle='#66707f';x.fillRect(0,0,s,s);for(let i=0;i<80;i++){const v=130+Math.random()*80|0;x.fillStyle=`rgba(${v},${v},${v},0.3)`;x.fillRect(Math.random()*s,Math.random()*s,2,2);} }),
+    wood: textureFromPainter((x,s)=>{x.fillStyle='#6b4226';x.fillRect(0,0,s,s);for(let y=0;y<s;y+=4){x.fillStyle=`rgba(120,80,50,${0.2+Math.random()*0.4})`;x.fillRect(0,y,s,2);} }),
+    leaves: textureFromPainter((x,s)=>{x.fillStyle='#2f8f4a';x.fillRect(0,0,s,s);for(let i=0;i<90;i++){x.fillStyle=`rgba(${20+Math.random()*30},${130+Math.random()*120},${30+Math.random()*40},0.5)`;x.fillRect(Math.random()*s,Math.random()*s,3,3);} }),
+    sand: textureFromPainter((x,s)=>{x.fillStyle='#dbc788';x.fillRect(0,0,s,s);for(let i=0;i<100;i++){x.fillStyle=`rgba(255,${200+Math.random()*55|0},${120+Math.random()*80|0},0.22)`;x.fillRect(Math.random()*s,Math.random()*s,1,1);} }),
+    water: textureFromPainter((x,s)=>{x.fillStyle='#3e7bce';x.fillRect(0,0,s,s);for(let i=0;i<12;i++){x.fillStyle='rgba(180,220,255,0.25)';x.fillRect(0, i*3+(i%2), s, 1);} }),
+    coal: textureFromPainter((x,s)=>{x.fillStyle='#5e6672';x.fillRect(0,0,s,s);for(let i=0;i<18;i++){x.fillStyle='#16181d';x.beginPath();x.arc(Math.random()*s,Math.random()*s,2+Math.random()*2,0,Math.PI*2);x.fill();} }),
+    iron: textureFromPainter((x,s)=>{x.fillStyle='#707781';x.fillRect(0,0,s,s);for(let i=0;i<14;i++){x.fillStyle='#d7b273';x.fillRect(Math.random()*s,Math.random()*s,3,3);} }),
+    diamond: textureFromPainter((x,s)=>{x.fillStyle='#617488';x.fillRect(0,0,s,s);for(let i=0;i<12;i++){x.fillStyle='#42d7ff';x.fillRect(Math.random()*s,Math.random()*s,3,3);} }),
+  };
+
+  const blocks = {
+    0: {name:'air',solid:false},
+    1: {name:'grass',solid:true,drop:'dirt'},
+    2: {name:'dirt',solid:true,drop:'dirt'},
+    3: {name:'stone',solid:true,drop:'stone'},
+    4: {name:'wood',solid:true,drop:'wood'},
+    5: {name:'leaves',solid:false,drop:'leaves'},
+    6: {name:'sand',solid:true,drop:'sand'},
+    7: {name:'water',solid:false,drop:null},
+    8: {name:'coal',solid:true,drop:'coal'},
+    9: {name:'iron',solid:true,drop:'iron'},
+    10:{name:'diamond',solid:true,drop:'diamond'}
+  };
+  const idByName = Object.fromEntries(Object.entries(blocks).map(([k,v])=>[v.name,+k]));
+
+  const recipes = [
+    {name:'Stone x4', cost:{dirt:2}, out:{stone:4}},
+    {name:'Wood x3', cost:{dirt:2, leaves:1}, out:{wood:3}},
+    {name:'Glass(Sand) x4', cost:{sand:2, coal:1}, out:{sand:4}},
+    {name:'Iron block x2', cost:{stone:2, iron:1}, out:{iron:2}},
+    {name:'Diamond block', cost:{iron:2, coal:2}, out:{diamond:1}},
+  ];
+
+  const texImg = {};
+  Object.entries(textures).forEach(([k,src])=>{ const i=new Image(); i.src=src; texImg[k]=i; });
+
+  const world = Array.from({length: WORLD_H}, ()=>Array(WORLD_W).fill(0));
+  function terrainHeight(x){
+    return 48 + Math.sin(x*0.08)*8 + Math.sin(x*0.021)*15 + Math.sin(x*0.19)*2;
+  }
+  for(let x=0;x<WORLD_W;x++){
+    let h = Math.floor(terrainHeight(x));
+    for(let y=h;y<WORLD_H;y++){
+      if (y===h) world[y][x] = 1;
+      else if (y < h+4) world[y][x] = 2;
+      else world[y][x] = 3;
+      if (y > h+6 && Math.random()<0.05) world[y][x]=8;
+      if (y > h+16 && Math.random()<0.03) world[y][x]=9;
+      if (y > h+28 && Math.random()<0.015) world[y][x]=10;
+    }
+    if (h < 42) for(let y=h+1;y<44;y++) world[y][x] = 7;
+    if (h < 44 && Math.random()<0.4) world[h][x]=6;
+    if (Math.random()<0.06) {
+      const ty = h-1;
+      if (ty>8) {
+        for(let t=0;t<4;t++) world[ty-t][x]=4;
+        for(let lx=-2;lx<=2;lx++) for(let ly=-2;ly<=1;ly++) {
+          if (Math.abs(lx)+Math.abs(ly)<4 && world[ty-4+ly]?.[x+lx]===0) world[ty-4+ly][x+lx]=5;
+        }
+      }
+    }
+  }
+
+  const player = {x: 60, y: 20, w: 0.75, h: 1.65, vx:0, vy:0, hp:100, food:100, onGround:false, facing:1};
+  const inventory = { dirt:20, stone:0, wood:8, leaves:2, sand:0, coal:0, iron:0, diamond:0 };
+  const hotbar = ['dirt','stone','wood','leaves','sand','coal','iron','diamond','grass'];
+  let selected = 0;
+
+  const mobs = [];
+  const particles = [];
+  let time = 0;
+  let kills = 0;
+
+  const keys = {};
+  addEventListener('keydown', e => {
+    audio.enable();
+    keys[e.key.toLowerCase()] = true;
+    if ('123456789'.includes(e.key)) selected = +e.key - 1;
+    if (e.key.toLowerCase() === 'c') craftingEl.style.display = craftingEl.style.display === 'block' ? 'none' : 'block';
+    if (e.key.toLowerCase() === 'm') audio.toggleMusic();
+  });
+  addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+  addEventListener('contextmenu', e => e.preventDefault());
+
+  function getBlock(x,y){ return (world[y] && world[y][x]) ?? 0; }
+  function setBlock(x,y,v){ if(world[y] && x>=0 && x<WORLD_W) world[y][x]=v; }
+  function solidAt(x,y){ return blocks[getBlock(x|0,y|0)].solid; }
+
+  const mouse = {x:0,y:0,down:false,btn:0};
+  canvas.addEventListener('mousemove', e => { mouse.x=e.clientX; mouse.y=e.clientY; });
+  canvas.addEventListener('mousedown', e => { audio.enable(); mouse.down=true; mouse.btn=e.button; });
+  canvas.addEventListener('mouseup', ()=>mouse.down=false);
+
+  function spawnParticles(x,y,cnt,color) {
+    for(let i=0;i<cnt;i++) particles.push({x,y,vx:rand(0.2,-0.2),vy:rand(-0.1,-0.8),life:rand(0.8,0.2),color,size:rand(6,2)});
+  }
+
+  function playerCollisions(){
+    player.onGround = false;
+    const future = {x:player.x + player.vx, y:player.y + player.vy};
+
+    const x0 = Math.floor(future.x), x1 = Math.floor(future.x + player.w);
+    const y0 = Math.floor(player.y), y1 = Math.floor(player.y + player.h - 0.01);
+    for (let y=y0; y<=y1; y++) {
+      if (player.vx > 0 && solidAt(x1, y)) { future.x = x1 - player.w; player.vx = 0; }
+      if (player.vx < 0 && solidAt(x0, y)) { future.x = x0 + 1; player.vx = 0; }
+    }
+
+    const xx0 = Math.floor(future.x), xx1 = Math.floor(future.x + player.w - 0.01);
+    const yy0 = Math.floor(future.y), yy1 = Math.floor(future.y + player.h);
+    for(let x=xx0; x<=xx1; x++) {
+      if (player.vy > 0 && solidAt(x, yy1)) { future.y = yy1 - player.h; player.vy = 0; player.onGround = true; }
+      if (player.vy < 0 && solidAt(x, yy0)) { future.y = yy0 + 1; player.vy = 0.05; }
+    }
+
+    player.x = clamp(future.x,0,WORLD_W-player.w);
+    player.y = clamp(future.y,0,WORLD_H-player.h-1);
+  }
+
+  function tickPlayer(){
+    const left = keys['a'] || keys['arrowleft'];
+    const right = keys['d'] || keys['arrowright'];
+    if (left) { player.vx -= 0.08; player.facing=-1; }
+    if (right){ player.vx += 0.08; player.facing=1; }
+
+    if ((keys[' '] || keys['w'] || keys['arrowup']) && player.onGround){
+      player.vy = -0.92;
+      player.onGround = false;
+      audio.jump();
+    }
+
+    player.vy += GRAVITY * (getBlock(player.x|0, (player.y+player.h)|0)===7 ? 0.35 : 1);
+    player.vx *= FRICTION;
+    player.vx = clamp(player.vx, -0.44, 0.44);
+    player.vy = clamp(player.vy, -1.6, 1.2);
+
+    playerCollisions();
+    player.food = Math.max(0, player.food - 0.004);
+    if (player.food <= 0 && Math.random()<0.02) player.hp = Math.max(0, player.hp - 0.25);
+    if (player.hp <= 0) {
+      player.hp = 100; player.food = 100; player.x = 60; player.y = 18;
+    }
+  }
+
+  function cursorBlock(camX, camY){
+    return {
+      x: Math.floor((mouse.x + camX)/BLOCK),
+      y: Math.floor((mouse.y + camY)/BLOCK)
+    };
+  }
+
+  let mineCooldown = 0;
+  function handleMouse(camX, camY, dt){
+    if (!mouse.down) return;
+    mineCooldown -= dt;
+    if (mineCooldown > 0) return;
+    const c = cursorBlock(camX, camY);
+    const id = getBlock(c.x,c.y);
+    const dx = c.x-(player.x+player.w/2), dy = c.y-(player.y+player.h/2);
+    if (Math.hypot(dx,dy)>6) return;
+
+    if (mouse.btn===0) {
+      if (id && id!==7) {
+        const d = blocks[id].drop;
+        if (d) inventory[d] = (inventory[d]||0)+1;
+        setBlock(c.x,c.y,0);
+        spawnParticles((c.x+0.5)*BLOCK,(c.y+0.5)*BLOCK,10,'#fff');
+        audio.mine();
+        mineCooldown = 0.07;
+      }
+    } else if (mouse.btn===2) {
+      const pick = hotbar[selected];
+      const bid = idByName[pick] ?? 2;
+      if (getBlock(c.x,c.y)===0 && (inventory[pick]||0)>0) {
+        const px = Math.floor(player.x), py = Math.floor(player.y);
+        const insidePlayer = c.x>=px && c.x<=Math.floor(player.x+player.w) && c.y>=py && c.y<=Math.floor(player.y+player.h);
+        if (!insidePlayer) {
+          setBlock(c.x,c.y,bid);
+          inventory[pick]--;
+          spawnParticles((c.x+0.5)*BLOCK,(c.y+0.5)*BLOCK,7,'#9ad');
+          audio.place();
+          mineCooldown = 0.09;
+        }
+      }
+    }
+  }
+
+  function tickMobs(dt, daylight){
+    if (Math.random()<0.02 && mobs.length<20 && daylight<0.5) {
+      mobs.push({x:player.x+rand(14,-14), y:8, vx:0, vy:0, hp:35, w:0.8, h:1.4});
+    }
+    for (let i=mobs.length-1;i>=0;i--) {
+      const m = mobs[i];
+      const dir = Math.sign((player.x-m.x));
+      m.vx += dir * 0.015;
+      m.vx = clamp(m.vx, -0.18, 0.18);
+      m.vy += GRAVITY;
+      m.vx *= 0.9;
+
+      const nx = m.x + m.vx;
+      const ny = m.y + m.vy;
+      if (solidAt((nx)|0, m.y|0) || solidAt((nx+m.w)|0, m.y|0)) m.vx*=-0.6;
+      if (solidAt(nx|0, (ny+m.h)|0) || solidAt((nx+m.w)|0, (ny+m.h)|0)) {m.vy=0; m.y = Math.floor(ny+m.h)-m.h;} else m.y=ny;
+      m.x = nx;
+
+      if (Math.abs(player.x-m.x)<0.9 && Math.abs(player.y-m.y)<1.2) {
+        player.hp = Math.max(0, player.hp - 0.16);
+        if (Math.random()<0.2) audio.hurt();
+      }
+
+      if (mouse.down && mouse.btn===0 && mineCooldown<=0) {
+        const cx = (mouse.x + camera.x)/BLOCK;
+        const cy = (mouse.y + camera.y)/BLOCK;
+        if (Math.abs(cx-m.x)<0.9 && Math.abs(cy-m.y)<1.2) {
+          m.hp -= 8;
+          spawnParticles((m.x+0.3)*BLOCK,(m.y+0.6)*BLOCK,8,'#f66');
+          mineCooldown = 0.1;
+        }
+      }
+
+      if (m.hp<=0 || m.y>WORLD_H+5) { mobs.splice(i,1); kills++; inventory.coal=(inventory.coal||0)+1; }
+    }
+  }
+
+  function renderHotbar(){
+    hotbarEl.innerHTML='';
+    hotbar.forEach((name, i) => {
+      const slot = document.createElement('div');
+      slot.className = 'slot' + (i===selected ? ' selected':'');
+      const img = document.createElement('img');
+      img.src = textures[name] || textures.dirt;
+      const qty = document.createElement('span');
+      qty.className = 'qty';
+      qty.textContent = inventory[name] ?? 0;
+      slot.append(img, qty);
+      slot.onclick = () => selected=i;
+      hotbarEl.appendChild(slot);
+    });
+  }
+
+  function renderCrafting(){
+    craftingEl.innerHTML = '<h3>Quantum Crafting</h3>';
+    recipes.forEach(r => {
+      const can = Object.entries(r.cost).every(([k,v]) => (inventory[k]||0)>=v);
+      const div = document.createElement('div');
+      div.className = 'recipe';
+      div.innerHTML = `<span>${r.name}<br><small>${Object.entries(r.cost).map(([k,v])=>`${k}:${v}`).join(' • ')}</small></span>`;
+      const btn = document.createElement('button');
+      btn.textContent = 'Craft';
+      btn.disabled = !can;
+      btn.onclick = () => {
+        if (!Object.entries(r.cost).every(([k,v]) => (inventory[k]||0)>=v)) return;
+        Object.entries(r.cost).forEach(([k,v])=>inventory[k]-=v);
+        Object.entries(r.out).forEach(([k,v])=>inventory[k]=(inventory[k]||0)+v);
+        audio.craft();
+        renderHotbar();
+        renderCrafting();
+      };
+      div.appendChild(btn);
+      craftingEl.appendChild(div);
+    });
+  }
+
+  const camera = {x:0,y:0};
+  function draw(){
+    const w = canvas.width = innerWidth;
+    const h = canvas.height = innerHeight;
+
+    const daylight = (Math.sin(time*0.03)+1)/2;
+    const skyTop = `rgb(${20+daylight*60|0},${30+daylight*110|0},${55+daylight*150|0})`;
+    const skyBottom = `rgb(${10+daylight*30|0},${15+daylight*40|0},${25+daylight*70|0})`;
+    const g = ctx.createLinearGradient(0,0,0,h);
+    g.addColorStop(0, skyTop); g.addColorStop(1, skyBottom);
+    ctx.fillStyle = g; ctx.fillRect(0,0,w,h);
+
+    const sunX = (Math.sin(time*0.006)*0.45+0.5)*w;
+    const sunY = (0.75-Math.cos(time*0.006)*0.5)*h;
+    ctx.beginPath();
+    ctx.fillStyle = daylight>0.4 ? 'rgba(255,240,170,0.9)' : 'rgba(220,230,255,0.65)';
+    ctx.arc(sunX,sunY,26,0,Math.PI*2);ctx.fill();
+
+    camera.x = clamp((player.x+player.w/2)*BLOCK - w/2, 0, WORLD_W*BLOCK - w);
+    camera.y = clamp((player.y+player.h/2)*BLOCK - h/2, 0, WORLD_H*BLOCK - h);
+
+    for(let i=0;i<24;i++){
+      const cx = ((i*513 + time*14)%(w+300))-120;
+      const cy = 100 + Math.sin(i*3.7+time*0.2)*12;
+      ctx.fillStyle = `rgba(255,255,255,${0.04+daylight*0.22})`;
+      ctx.fillRect(cx, cy, 90, 24);
+      ctx.fillRect(cx+14, cy-12, 48, 22);
+    }
+
+    const sx = Math.floor(camera.x/BLOCK)-1;
+    const ex = Math.ceil((camera.x+w)/BLOCK)+1;
+    const sy = Math.floor(camera.y/BLOCK)-1;
+    const ey = Math.ceil((camera.y+h)/BLOCK)+1;
+
+    for(let y=sy;y<=ey;y++) for(let x=sx;x<=ex;x++) {
+      const id = getBlock(x,y);
+      if (!id) continue;
+      const b = blocks[id].name;
+      const px = x*BLOCK-camera.x, py = y*BLOCK-camera.y;
+      if (b==='water') {
+        ctx.globalAlpha = 0.65;
+        ctx.drawImage(texImg.water, px, py, BLOCK, BLOCK);
+        ctx.globalAlpha = 1;
+      } else ctx.drawImage(texImg[b] || texImg.dirt, px, py, BLOCK, BLOCK);
+      if (id>=8) { ctx.strokeStyle='rgba(255,255,255,0.18)'; ctx.strokeRect(px+2,py+2,BLOCK-4,BLOCK-4); }
+    }
+
+    mobs.forEach(m=>{
+      const px = m.x*BLOCK-camera.x, py = m.y*BLOCK-camera.y;
+      ctx.fillStyle = '#6b1e1e';
+      ctx.fillRect(px,py,m.w*BLOCK,m.h*BLOCK);
+      ctx.fillStyle = '#ff9f9f';
+      ctx.fillRect(px+5,py+8,5,5);
+      ctx.fillRect(px+15,py+8,5,5);
+    });
+
+    particles.forEach((p,i)=>{
+      p.life -= 0.016;
+      p.x += p.vx*BLOCK; p.y += p.vy*BLOCK; p.vy += 0.02;
+      ctx.fillStyle = p.color;
+      ctx.globalAlpha = Math.max(0,p.life);
+      ctx.fillRect(p.x-camera.x,p.y-camera.y,p.size,p.size);
+      ctx.globalAlpha = 1;
+      if (p.life<=0) particles.splice(i,1);
+    });
+
+    const pX = player.x*BLOCK-camera.x, pY = player.y*BLOCK-camera.y;
+    ctx.fillStyle = '#f0d5b6'; ctx.fillRect(pX+4,pY+2,10,11);
+    ctx.fillStyle = '#48b'; ctx.fillRect(pX+2,pY+13,14,20);
+    ctx.fillStyle = '#2b5'; ctx.fillRect(pX+2,pY+33,6,7); ctx.fillRect(pX+10,pY+33,6,7);
+    ctx.fillStyle = '#111'; ctx.fillRect(pX+(player.facing>0?10:6), pY+6,2,2);
+
+    const c = cursorBlock(camera.x,camera.y);
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(c.x*BLOCK-camera.x,c.y*BLOCK-camera.y,BLOCK,BLOCK);
+
+    if (daylight < 0.4) {
+      ctx.fillStyle = `rgba(4,6,12,${0.62-daylight*0.8})`;
+      ctx.fillRect(0,0,w,h);
+    }
+
+    statsEl.innerHTML = `
+      <b>NovaCraft // Survival ∞</b><br>
+      HP: <span style="color:${player.hp<35?'#fca5a5':'#86efac'}">${player.hp.toFixed(0)}</span> &nbsp; 
+      Hunger: <span style="color:${player.food<35?'#facc15':'#fde68a'}">${player.food.toFixed(0)}</span><br>
+      Pos: ${player.x.toFixed(1)}, ${player.y.toFixed(1)} &nbsp; Kills: ${kills}<br>
+      Cycle: ${daylight>0.45?'Day':'Night'} • Music: ${audio.musicOn?'On':'Off'} • Mobs: ${mobs.length}
+    `;
+  }
+
+  function saveGame(){
+    const data = {player:{x:player.x,y:player.y,hp:player.hp,food:player.food},inventory,kills,world};
+    localStorage.setItem('novacraft-save', JSON.stringify(data));
+  }
+  function loadGame(){
+    try {
+      const raw = localStorage.getItem('novacraft-save'); if (!raw) return;
+      const s = JSON.parse(raw);
+      if (s.player) Object.assign(player, s.player);
+      if (s.inventory) Object.assign(inventory, s.inventory);
+      if (Array.isArray(s.world) && s.world.length===WORLD_H) {
+        for(let y=0;y<WORLD_H;y++) for(let x=0;x<WORLD_W;x++) world[y][x]=s.world[y][x];
+      }
+      kills = s.kills||0;
+    } catch {}
+  }
+
+  loadGame();
+  setInterval(saveGame, 5000);
+
+  let last = performance.now();
+  function loop(now){
+    const dt = Math.min(0.05, (now-last)/1000);
+    last = now;
+    time += dt*60;
+
+    tickPlayer();
+    handleMouse(camera.x, camera.y, dt);
+    const daylight = (Math.sin(time*0.03)+1)/2;
+    tickMobs(dt, daylight);
+    audio.tickMusic(dt);
+
+    renderHotbar();
+    if (craftingEl.style.display==='block') renderCrafting();
+    draw();
+
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
